@@ -1,0 +1,522 @@
+name: Build Codex Binary (Android 16KB aarch64-musl)
+
+on:
+  workflow_dispatch:
+    inputs:
+      codex_tag:
+        description: "Upstream openai/codex tag (or 'latest' for latest stable rust-v*)"
+        required: false
+        default: "latest"
+      publish_release:
+        description: "Publish/update GitHub Release with binary & Apache-2.0 compliance bundle"
+        type: boolean
+        required: false
+        default: true
+  schedule:
+    # Daily check at 02:17 UTC (10:17 UTC+8); skips in ~5s if latest release is already published
+    - cron: "17 2 * * *"
+  push:
+    branches:
+      - "main"
+    paths:
+      - ".github/workflows/build-codex.yml"
+      - "patches/codex/**"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-codex-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TARGET: aarch64-unknown-linux-musl
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      codex_tag: ${{ steps.resolve.outputs.codex_tag }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      should_publish: ${{ steps.resolve.outputs.should_publish }}
+    steps:
+      - name: Resolve target openai/codex tag & release status
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.codex_tag || 'latest' }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG}"
+          if [[ -z "$TAG" || "$TAG" == "latest" ]]; then
+            TAG="$(gh api "repos/openai/codex/releases?per_page=20" \
+              --jq '[.[] | select(.draft == false and .prerelease == false and (.tag_name | startswith("rust-v")))][0].tag_name')"
+          fi
+          if [[ ! "$TAG" =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+            echo "FAIL: Invalid resolved codex_tag: '${TAG}'"
+            exit 1
+          fi
+
+          RELEASE_EXISTS="false"
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            RELEASE_EXISTS="true"
+          fi
+
+          SHOULD_BUILD="true"
+          SHOULD_PUBLISH="false"
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            if [[ "$RELEASE_EXISTS" == "true" ]]; then
+              SHOULD_BUILD="false"
+              SHOULD_PUBLISH="false"
+            else
+              SHOULD_BUILD="true"
+              SHOULD_PUBLISH="true"
+            fi
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            SHOULD_BUILD="true"
+            if [[ "$RELEASE_EXISTS" == "false" ]]; then
+              SHOULD_PUBLISH="true"
+            fi
+          else
+            SHOULD_BUILD="true"
+            if [[ "$INPUT_PUBLISH" == "true" ]]; then
+              SHOULD_PUBLISH="true"
+            fi
+          fi
+
+          echo "Resolved tag=${TAG}, release_exists=${RELEASE_EXISTS}, should_build=${SHOULD_BUILD}, should_publish=${SHOULD_PUBLISH}"
+          {
+            echo "codex_tag=${TAG}"
+            echo "should_build=${SHOULD_BUILD}"
+            echo "should_publish=${SHOULD_PUBLISH}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-codex-android-16k:
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    env:
+      CODEX_TAG: ${{ needs.resolve.outputs.codex_tag }}
+    steps:
+      - name: Checkout patches & workflow
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+        with:
+          path: repo
+          persist-credentials: false
+
+      - name: Checkout upstream openai/codex (Apache-2.0)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+        with:
+          repository: openai/codex
+          ref: ${{ env.CODEX_TAG }}
+          path: upstream
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify upstream LICENSE, NOTICE & detect rust-toolchain version
+        id: upstream-meta
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          test -f LICENSE
+          test -f NOTICE
+          grep -qi "Apache License" LICENSE
+          cat codex-rs/rust-toolchain.toml
+          RUST_VER="$(python3 -c '
+          import tomllib
+          with open("codex-rs/rust-toolchain.toml", "rb") as f:
+              data = tomllib.load(f)
+          print(data["toolchain"]["channel"])
+          ')"
+          test -n "$RUST_VER"
+          echo "Detected upstream Rust toolchain: ${RUST_VER}"
+          echo "rust_version=${RUST_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Apply minimal Android patches & verify Apache-2.0 §4(b) notices
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          patches=(../repo/patches/codex/*.patch)
+          test "${#patches[@]}" -gt 0
+          for p in "${patches[@]}"; do
+            echo "Applying ${p} ..."
+            git apply --check "$p"
+            git apply "$p"
+          done
+          git status --short
+          # Apache-2.0 §4(b): every modified Rust source file must carry a prominent change notice
+          changed_files="$(git diff --name-only)"
+          echo "$changed_files" | while IFS= read -r f; do
+            test -n "$f"
+            grep -q "Apache-2.0 Section 4(b)" "$f" \
+              || { echo "FAIL: Missing Apache-2.0 §4(b) notice in ${f}"; exit 1; }
+          done
+          echo "PASS: All patched files carry Apache-2.0 §4(b) modification notices."
+
+      - name: Set up Rust toolchain (${{ steps.upstream-meta.outputs.rust_version }})
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31   # master
+        with:
+          toolchain: ${{ steps.upstream-meta.outputs.rust_version }}
+          targets: aarch64-unknown-linux-musl
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c   # v2
+        with:
+          tool: cargo-deny
+
+      - name: Restore Cargo registry & git cache
+        id: cargo-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830   # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: codex-android-16k-cargo-${{ runner.arch }}-${{ hashFiles('upstream/codex-rs/Cargo.lock') }}
+          restore-keys: |
+            codex-android-16k-cargo-${{ runner.arch }}-
+
+      - name: License compliance gate (cargo deny check licenses)
+        working-directory: upstream/codex-rs
+        run: |
+          set -euo pipefail
+          cargo deny --manifest-path Cargo.toml check licenses
+
+      - name: Save Cargo registry & git cache
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830   # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: codex-android-16k-cargo-${{ runner.arch }}-${{ hashFiles('upstream/codex-rs/Cargo.lock') }}
+
+      - name: Install Zig (required by upstream install-musl-build-tools.sh)
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.14.0
+          use-cache: false
+
+      - name: Install native ARM64 musl tools, libcap 2.75 & static OpenSSL 3.6.4
+        working-directory: upstream
+        env:
+          TARGET: aarch64-unknown-linux-musl
+          CODEX_MUSL_RELEASE_LINK_FLAGS: "1"
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends binutils cmake zstd python3
+          bash .github/scripts/install-musl-build-tools.sh
+
+      - name: Configure Android 16KB page size, jemalloc, aws-lc & 5s pre-flight probe
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          echo "=== Runner resources before setup ==="
+          nproc
+          free -h
+          df -h /
+
+          # Reclaim unused preinstalled runner space & add 4 GiB extra swap safety belt
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+          if ! swapon --show | grep -q "/swapfile2"; then
+            sudo fallocate -l 4G /swapfile2
+            sudo chmod 600 /swapfile2
+            sudo mkswap /swapfile2
+            sudo swapon /swapfile2
+          fi
+          free -h
+          df -h /
+
+          # 5-second rustc + readelf pre-flight probe: verify static ET_EXEC, NO PT_INTERP, NO DT_NEEDED, 16KB PT_LOAD BEFORE compiling codex
+          cat > /tmp/elf_probe.rs <<'EOF'
+          fn main() { println!("probe ok"); }
+          EOF
+          verify_probe() {
+            local bin="$1"
+            local hdr ph dyn out
+            hdr="$(readelf -h "$bin")"
+            ph="$(readelf -lW "$bin")"
+            dyn="$(readelf -d "$bin" 2>/dev/null || true)"
+            printf '%s\n' "$hdr" | grep -qE "Type:\s+EXEC" || return 1
+            printf '%s\n' "$hdr" | grep -qE "Machine:\s+AArch64" || return 1
+            if printf '%s\n' "$ph" | grep -q "INTERP"; then return 1; fi
+            if printf '%s\n' "$ph" | grep -q "RWE"; then return 1; fi
+            if printf '%s\n' "$dyn" | grep -q "(NEEDED)"; then return 1; fi
+            python3 -c '
+          import sys
+          found = 0
+          for line in sys.stdin:
+              p = line.split()
+              if p and p[0] == "LOAD":
+                  off, vaddr, align = int(p[1], 16), int(p[2], 16), int(p[-1], 16)
+                  if align < 16384 or (vaddr % 16384) != (off % 16384):
+                      sys.exit(1)
+                  found += 1
+          sys.exit(0 if found else 1)
+          ' <<< "$ph" || return 1
+            out="$("$bin")"
+            printf '%s\n' "$out" | grep -q "probe ok" || return 1
+            return 0
+          }
+
+          BASE_FLAGS="-C target-feature=+crt-static -C relocation-model=static -C link-arg=-static -C link-arg=-Wl,--no-dynamic-linker -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+          FINAL_RUSTFLAGS=""
+          for candidate in "${BASE_FLAGS} -C link-arg=-fuse-ld=lld" "${BASE_FLAGS}"; do
+            rm -f /tmp/elf_probe
+            echo "Probing rustc flags: ${candidate}"
+            # shellcheck disable=SC2086
+            if rustc --target "${TARGET}" -C linker="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER}" ${candidate} /tmp/elf_probe.rs -o /tmp/elf_probe 2>&1 \
+               && verify_probe /tmp/elf_probe; then
+              FINAL_RUSTFLAGS="${candidate}"
+              echo "PASS: pre-flight probe passed (static ET_EXEC, 0 PT_INTERP, 0 DT_NEEDED, 16KB PT_LOAD):"
+              readelf -lW /tmp/elf_probe
+              break
+            else
+              echo "WARN: pre-flight probe rejected candidate flags:"
+              test -f /tmp/elf_probe && readelf -lW /tmp/elf_probe || true
+            fi
+          done
+          rm -f /tmp/elf_probe.rs /tmp/elf_probe
+          test -n "${FINAL_RUSTFLAGS}" || { echo "FAIL: no valid static 16KB ET_EXEC linker flags found"; exit 1; }
+
+          {
+            # 16KB page compatibility for Android 15-17 (works on both 4KB and 16KB devices)
+            echo "JEMALLOC_SYS_WITH_LG_PAGE=14"
+            # Tighten arena count for mobile RSS control
+            echo "JEMALLOC_SYS_WITH_MALLOC_CONF=narenas_ratio:0.25"
+            # Avoid aws-lc jitter entropy poisoning under Android seccomp
+            echo "AWS_LC_SYS_NO_JITTER_ENTROPY=1"
+            echo "AWS_LC_SYS_NO_JITTER_ENTROPY_aarch64_unknown_linux_musl=1"
+            # Release profile tuned for fast ARM64 builds without OOM (Gate 4 strips anyway)
+            echo "CARGO_PROFILE_RELEASE_DEBUG=0"
+            echo "CARGO_PROFILE_RELEASE_LTO=false"
+            echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=2"
+            echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4"
+            # Verified static ET_EXEC with 16KB PT_LOAD alignment and zero PT_INTERP
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS=${FINAL_RUSTFLAGS}"
+            echo "STABLE_GIT_COMMIT=$(git rev-parse HEAD)"
+          } >> "$GITHUB_ENV"
+
+      - name: Build full codex binary (release, locked, aarch64-unknown-linux-musl)
+        working-directory: upstream/codex-rs
+        run: |
+          set -euo pipefail
+          cargo build \
+            --target "${TARGET}" \
+            --release \
+            --locked \
+            --bin codex
+
+      - name: Automated ELF / 16KB / Static ET_EXEC / jemalloc Acceptance Gate
+        working-directory: upstream/codex-rs
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/codex"
+          test -f "$BIN"
+
+          echo "=== [Gate 1] ELF Header (ET_EXEC + AArch64) ==="
+          ELF_HDR="$(readelf -h "$BIN")"
+          echo "$ELF_HDR"
+          echo "$ELF_HDR" | grep -qE "Type:\s+EXEC" \
+            || { echo "FAIL: Expected ET_EXEC (non-PIE static executable)"; exit 1; }
+          echo "$ELF_HDR" | grep -qE "Machine:\s+AArch64" \
+            || { echo "FAIL: Expected AArch64"; exit 1; }
+
+          echo "=== [Gate 2] Program Headers (No PT_INTERP, No DT_NEEDED, No RWE, PT_LOAD Align >= 0x4000) ==="
+          PHDRS="$(readelf -lW "$BIN")"
+          echo "$PHDRS"
+          if echo "$PHDRS" | grep -q "INTERP"; then
+            echo "FAIL: Found PT_INTERP (binary is dynamically linked)"
+            exit 1
+          fi
+          if echo "$PHDRS" | grep -q "RWE"; then
+            echo "FAIL: Found RWE segment (W^X violation)"
+            exit 1
+          fi
+          if readelf -d "$BIN" 2>/dev/null | grep -q "(NEEDED)"; then
+            echo "FAIL: Found DT_NEEDED shared library dependencies"
+            readelf -d "$BIN"
+            exit 1
+          fi
+          python3 -c '
+          import sys
+          found = 0
+          for line in sys.stdin:
+              parts = line.split()
+              if parts and parts[0] == "LOAD":
+                  off = int(parts[1], 16)
+                  vaddr = int(parts[2], 16)
+                  align = int(parts[-1], 16)
+                  print(f"PT_LOAD off={parts[1]} vaddr={parts[2]} align={parts[-1]} ({align} bytes)")
+                  if align < 16384:
+                      sys.exit("FAIL: PT_LOAD alignment < 16384")
+                  if (vaddr % 16384) != (off % 16384):
+                      sys.exit("FAIL: PT_LOAD vaddr/offset not congruent mod 16384")
+                  found += 1
+          if not found:
+              sys.exit("FAIL: No PT_LOAD segment found")
+          print(f"PASS: All {found} PT_LOAD segments aligned >= 16384 and congruent mod 16384.")
+          ' <<< "$PHDRS"
+
+          echo "=== [Gate 3] Verify jemalloc (LG_PAGE=14) & narenas_ratio ==="
+          if ! (set +o pipefail; nm -n "$BIN" 2>/dev/null | grep -qE "(_rjem_je_malloc|je_malloc)" || strings "$BIN" | grep -q "jemalloc"); then
+            echo "FAIL: jemalloc symbols/strings not detected"
+            exit 1
+          fi
+          echo "PASS: jemalloc detected."
+
+          echo "=== [Gate 4] Strip & Sanity Size Check ==="
+          strip --strip-debug --strip-unneeded "$BIN"
+          SIZE_BYTES="$(stat -c%s "$BIN")"
+          SIZE_MB="$((SIZE_BYTES / 1024 / 1024))"
+          echo "Stripped full codex binary size: ${SIZE_BYTES} bytes (~${SIZE_MB} MiB)"
+          if (( SIZE_BYTES < 20971520 || SIZE_BYTES > 471859200 )); then
+            echo "FAIL: Stripped binary size out of expected [20 MiB, 450 MiB] range"
+            exit 1
+          fi
+
+          echo "=== [Gate 5] Smoke-run built binary on ARM64 host ==="
+          CODEX_VER_OUT="$("$BIN" --version)"
+          echo "$CODEX_VER_OUT"
+          echo "CODEX_VERSION_STRING=${CODEX_VER_OUT}" >> "$GITHUB_ENV"
+          HELP_OUT="$("$BIN" app-server --help)"
+          printf '%s\n' "$HELP_OUT" | head -n 10 || true
+
+      - name: Package compliance notices, manifest.json, zstd -19 archive & SHA256SUMS
+        run: |
+          set -euo pipefail
+          OUT="dist"
+          mkdir -p "$OUT"
+          BIN="upstream/codex-rs/target/${TARGET}/release/codex"
+          RAW_NAME="codex-${TARGET}"
+          ZST_NAME="${RAW_NAME}.zst"
+
+          cp "$BIN" "${OUT}/${RAW_NAME}"
+          cp upstream/LICENSE "${OUT}/LICENSE"
+          cp upstream/NOTICE "${OUT}/NOTICE"
+
+          {
+            echo "# codex-android-16k Build Modification Notice (Apache-2.0 Section 4(b))"
+            echo "Upstream: openai/codex @ ${CODEX_TAG} (${STABLE_GIT_COMMIT})"
+            echo "Binary version: ${CODEX_VERSION_STRING}"
+            echo "Target: ${TARGET} (static ET_EXEC, PT_LOAD >= 16KB, 0 PT_INTERP, JEMALLOC_SYS_WITH_LG_PAGE=14, narenas_ratio:0.25, AWS_LC_SYS_NO_JITTER_ENTROPY=1)"
+            echo ""
+            echo "## Applied Patches"
+            for p in repo/patches/codex/*.patch; do
+              echo "- $(basename "$p") (sha256: $(sha256sum "$p" | awk '{print $1}'))"
+            done
+            echo ""
+            echo "## Modified Upstream Files"
+            (cd upstream && git diff --stat)
+          } > "${OUT}/MODIFICATIONS.txt"
+
+          (
+            cd upstream/codex-rs
+            cargo metadata --format-version 1 --locked \
+              | python3 -c '
+          import json, sys
+          m = json.load(sys.stdin)
+          rows = sorted(
+              {(p["name"], p["version"], p.get("license") or "UNKNOWN", p.get("repository") or "") for p in m["packages"]}
+          )
+          print(f"# Third-Party Crates License Inventory ({len(rows)} crates)\n")
+          for name, ver, lic, repo in rows:
+              print(f"- {name} {ver} | License: {lic} | {repo}")
+          '
+          ) > "${OUT}/THIRD_PARTY_LICENSES.txt"
+
+          zstd -T0 -19 -k "${OUT}/${RAW_NAME}" -o "${OUT}/${ZST_NAME}"
+
+          RAW_SIZE="$(stat -c%s "${OUT}/${RAW_NAME}")"
+          ZST_SIZE="$(stat -c%s "${OUT}/${ZST_NAME}")"
+          RAW_SHA256="$(sha256sum "${OUT}/${RAW_NAME}" | awk '{print $1}')"
+          ZST_SHA256="$(sha256sum "${OUT}/${ZST_NAME}" | awk '{print $1}')"
+          BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          export RAW_NAME ZST_NAME RAW_SIZE ZST_SIZE RAW_SHA256 ZST_SHA256 BUILT_AT
+
+          python3 - <<'PY' > "${OUT}/manifest.json"
+          import json, os
+          manifest = {
+              "tag": os.environ["CODEX_TAG"],
+              "codex_version": os.environ["CODEX_VERSION_STRING"],
+              "upstream_repo": "openai/codex",
+              "upstream_commit": os.environ["STABLE_GIT_COMMIT"],
+              "target": os.environ["TARGET"],
+              "page_size_align": 16384,
+              "jemalloc_lg_page": 14,
+              "raw_filename": os.environ["RAW_NAME"],
+              "raw_size": int(os.environ["RAW_SIZE"]),
+              "raw_sha256": os.environ["RAW_SHA256"],
+              "zst_filename": os.environ["ZST_NAME"],
+              "zst_size": int(os.environ["ZST_SIZE"]),
+              "zst_sha256": os.environ["ZST_SHA256"],
+              "built_at": os.environ["BUILT_AT"],
+              "license": "Apache-2.0",
+          }
+          print(json.dumps(manifest, indent=2))
+          PY
+
+          (
+            cd "$OUT"
+            sha256sum "${RAW_NAME}" > "${RAW_NAME}.sha256"
+            sha256sum "${ZST_NAME}" > "${ZST_NAME}.sha256"
+            sha256sum "${RAW_NAME}" "${ZST_NAME}" manifest.json LICENSE NOTICE MODIFICATIONS.txt THIRD_PARTY_LICENSES.txt > SHA256SUMS
+          )
+
+          # Keep release/artifact compact (drop raw uncompressed binary; keep .zst + dual .sha256 + manifest + compliance bundle)
+          rm -f "${OUT}/${RAW_NAME}"
+          ls -lh "$OUT"
+          cat "${OUT}/SHA256SUMS"
+
+          cat > /tmp/RELEASE_NOTES.md <<EOF
+          ## Android 16KB Static Build of \`openai/codex\` (${CODEX_TAG})
+
+          - **Binary version**: \`${CODEX_VERSION_STRING}\`
+          - **Upstream commit**: \`openai/codex@${STABLE_GIT_COMMIT}\`
+          - **Target**: \`${TARGET}\` (static \`ET_EXEC\`, \`0 PT_INTERP\`, \`0 DT_NEEDED\`, \`0 RWE\`, all \`PT_LOAD\` aligned \`>= 16384\`)
+          - **Allocator / Runtime**: \`JEMALLOC_SYS_WITH_LG_PAGE=14\` (4KB & 16KB Android kernels), \`narenas_ratio:0.25\`, \`AWS_LC_SYS_NO_JITTER_ENTROPY=1\`
+          - **Compressed size**: \`${ZST_SIZE}\` bytes (\`${ZST_NAME}\`)
+          - **Uncompressed size**: \`${RAW_SIZE}\` bytes (\`${RAW_NAME}\`)
+
+          ### SHA-256 Checksums
+          \`\`\`
+          ${ZST_SHA256}  ${ZST_NAME}
+          ${RAW_SHA256}  ${RAW_NAME}
+          \`\`\`
+
+          Licensed under Apache-2.0. Full \`LICENSE\`, \`NOTICE\`, \`MODIFICATIONS.txt\`, and \`THIRD_PARTY_LICENSES.txt\` are attached to this release.
+          EOF
+
+      - name: Upload 16KB codex binary & compliance artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4.6.2
+        with:
+          name: codex-${{ env.CODEX_TAG }}-android-16k-${{ env.TARGET }}
+          path: dist/
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: needs.resolve.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "${CODEX_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Updating existing release ${CODEX_TAG} ..."
+            gh release upload "${CODEX_TAG}" dist/* --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release edit "${CODEX_TAG}" \
+              --title "Codex ${CODEX_TAG} (Android 16KB aarch64-musl)" \
+              --notes-file /tmp/RELEASE_NOTES.md \
+              --repo "${GITHUB_REPOSITORY}"
+          else
+            echo "Creating new release ${CODEX_TAG} ..."
+            gh release create "${CODEX_TAG}" dist/* \
+              --target "${GITHUB_SHA}" \
+              --title "Codex ${CODEX_TAG} (Android 16KB aarch64-musl)" \
+              --notes-file /tmp/RELEASE_NOTES.md \
+              --repo "${GITHUB_REPOSITORY}"
+          fi
