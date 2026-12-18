@@ -387,7 +387,7 @@ jobs:
           HELP_OUT="$("$BIN" app-server --help)"
           printf '%s\n' "$HELP_OUT" | head -n 10 || true
 
-      - name: Package compliance notices, manifest.json, zstd -19 archive & SHA256SUMS
+      - name: Package compliance notices, manifest.json & zstd -19 archive
         run: |
           set -euo pipefail
           OUT="dist"
@@ -461,18 +461,6 @@ jobs:
           print(json.dumps(manifest, indent=2))
           PY
 
-          (
-            cd "$OUT"
-            sha256sum "${RAW_NAME}" > "${RAW_NAME}.sha256"
-            sha256sum "${ZST_NAME}" > "${ZST_NAME}.sha256"
-            sha256sum "${RAW_NAME}" "${ZST_NAME}" manifest.json LICENSE NOTICE MODIFICATIONS.txt THIRD_PARTY_LICENSES.txt > SHA256SUMS
-          )
-
-          # Keep release/artifact compact (drop raw uncompressed binary; keep .zst + dual .sha256 + manifest + compliance bundle)
-          rm -f "${OUT}/${RAW_NAME}"
-          ls -lh "$OUT"
-          cat "${OUT}/SHA256SUMS"
-
           cat > /tmp/RELEASE_NOTES.md <<EOF
           ## Android 16KB Static Build of \`openai/codex\` (${CODEX_TAG})
 
@@ -491,6 +479,238 @@ jobs:
 
           Licensed under Apache-2.0. Full \`LICENSE\`, \`NOTICE\`, \`MODIFICATIONS.txt\`, and \`THIRD_PARTY_LICENSES.txt\` are attached to this release.
           EOF
+
+      - name: Sign & self-verify manifest.json (Ed25519) & generate SHA256SUMS
+        env:
+          CODEX_MANIFEST_SIGN_KEY: ${{ secrets.CODEX_MANIFEST_SIGN_KEY }}
+          SHOULD_PUBLISH: ${{ needs.resolve.outputs.should_publish }}
+        run: |
+          set -euo pipefail
+          OUT="dist"
+          RAW_NAME="codex-${TARGET}"
+          ZST_NAME="${RAW_NAME}.zst"
+          NODE_BIN="$(command -v node || find / -maxdepth 5 -path '*/externals/node2*/bin/node' 2>/dev/null | head -n1 || true)"
+          test -n "${NODE_BIN}" || { echo "FAIL: node runtime not found for Ed25519 manifest signing"; exit 1; }
+
+          "${NODE_BIN}" - <<'NODE'
+          const crypto = require("node:crypto");
+          const fs = require("node:fs");
+
+          const PUBKEY_PEM =
+            "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA8yAydjQPvXfodj6yjyW4YxE8l73H1aPocPN93x+GWvg=\n-----END PUBLIC KEY-----\n";
+
+          function canonicalManifestPayload(manifest) {
+            const keys = Object.keys(manifest).filter((k) => k !== "signature" && k !== "sig").sort();
+            const ordered = {};
+            for (const k of keys) ordered[k] = manifest[k];
+            return Buffer.from(JSON.stringify(ordered), "utf8");
+          }
+
+          const shouldPublish = process.env.SHOULD_PUBLISH === "true";
+          const rawKey = String(process.env.CODEX_MANIFEST_SIGN_KEY || "").replace(/\r\n/g, "\n").trim();
+          const keyPem = rawKey.includes("\\n") && !rawKey.includes("\n") ? rawKey.replace(/\\n/g, "\n") : rawKey;
+
+          if (!keyPem) {
+            if (shouldPublish) {
+              console.error("FAIL: CODEX_MANIFEST_SIGN_KEY secret is required when publishing a release.");
+              process.exit(1);
+            }
+            console.warn("WARN: CODEX_MANIFEST_SIGN_KEY is unset on non-publish run; skipping manifest signing.");
+            process.exit(0);
+          }
+
+          let privKey;
+          try {
+            privKey = crypto.createPrivateKey(keyPem);
+          } catch (err) {
+            console.error("FAIL: Unable to parse CODEX_MANIFEST_SIGN_KEY as PEM private key:", err.message);
+            process.exit(1);
+          }
+          if (privKey.asymmetricKeyType !== "ed25519") {
+            console.error(`FAIL: Expected ed25519 signing key, got ${privKey.asymmetricKeyType}`);
+            process.exit(1);
+          }
+
+          const manifestPath = "dist/manifest.json";
+          const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+          delete manifest.signature;
+          delete manifest.sig;
+
+          const payload = canonicalManifestPayload(manifest);
+          const signature = crypto.sign(null, payload, privKey).toString("base64");
+          manifest.signature = signature;
+          fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+
+          // Immediately reload from disk and self-verify against the pinned official public key
+          const reloaded = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+          if (typeof reloaded.signature !== "string" || !reloaded.signature.trim()) {
+            console.error("FAIL: Signed manifest.json is missing signature field after write.");
+            process.exit(1);
+          }
+          const reloadPayload = canonicalManifestPayload(reloaded);
+          const ok = crypto.verify(null, reloadPayload, PUBKEY_PEM, Buffer.from(reloaded.signature, "base64"));
+          if (!ok) {
+            console.error("FAIL: Ed25519 self-verification against pinned public key FAILED (keypair mismatch or corrupted payload).");
+            process.exit(1);
+          }
+          console.log("PASS: manifest.json signed with Ed25519 and self-verified against pinned public key.");
+          NODE
+
+          (
+            cd "$OUT"
+            sha256sum "${RAW_NAME}" > "${RAW_NAME}.sha256"
+            sha256sum "${ZST_NAME}" > "${ZST_NAME}.sha256"
+            sha256sum "${RAW_NAME}" "${ZST_NAME}" manifest.json LICENSE NOTICE MODIFICATIONS.txt THIRD_PARTY_LICENSES.txt > SHA256SUMS
+          )
+
+          # Keep release/artifact compact (drop raw uncompressed binary; keep .zst + dual .sha256 + signed manifest + compliance bundle)
+          rm -f "${OUT}/${RAW_NAME}"
+          ls -lh "$OUT"
+          cat "${OUT}/SHA256SUMS"
+
+      - name: Pre-Publish Contract Verification
+        env:
+          SHOULD_PUBLISH: ${{ needs.resolve.outputs.should_publish }}
+        run: |
+          set -euo pipefail
+          OUT="dist"
+          RAW_NAME="codex-${TARGET}"
+          ZST_NAME="${RAW_NAME}.zst"
+          NODE_BIN="$(command -v node || find / -maxdepth 5 -path '*/externals/node2*/bin/node' 2>/dev/null | head -n1 || true)"
+          test -n "${NODE_BIN}" || { echo "FAIL: node runtime not found for contract verification"; exit 1; }
+
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+
+          echo "=== [Contract 1] Verify manifest.json schema, hashes & Ed25519 signature ==="
+          "${NODE_BIN}" - <<'NODE'
+          const crypto = require("node:crypto");
+          const fs = require("node:fs");
+          const path = require("node:path");
+
+          const PUBKEY_PEM =
+            "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA8yAydjQPvXfodj6yjyW4YxE8l73H1aPocPN93x+GWvg=\n-----END PUBLIC KEY-----\n";
+          const SHA256_RE = /^[0-9a-f]{64}$/;
+          const ASSET_RE = /^[A-Za-z0-9._-]{1,128}\.zst$/;
+
+          function canonicalManifestPayload(manifest) {
+            const keys = Object.keys(manifest).filter((k) => k !== "signature" && k !== "sig").sort();
+            const ordered = {};
+            for (const k of keys) ordered[k] = manifest[k];
+            return Buffer.from(JSON.stringify(ordered), "utf8");
+          }
+
+          function sha256File(p) {
+            return crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+          }
+
+          const manifestPath = path.join("dist", "manifest.json");
+          const m = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+          const shouldPublish = process.env.SHOULD_PUBLISH === "true";
+
+          if (typeof m.tag !== "string" || !/^rust-v\d+\.\d+\.\d+([-.][A-Za-z0-9.]+)?$/.test(m.tag)) {
+            throw new Error(`Invalid manifest.tag: ${m.tag}`);
+          }
+          if (typeof m.codex_version !== "string" || !m.codex_version.trim()) {
+            throw new Error("Missing or empty manifest.codex_version");
+          }
+          if (typeof m.zst_filename !== "string" || !ASSET_RE.test(m.zst_filename)) {
+            throw new Error(`Invalid manifest.zst_filename: ${m.zst_filename}`);
+          }
+          if (typeof m.zst_sha256 !== "string" || !SHA256_RE.test(m.zst_sha256)) {
+            throw new Error(`Invalid manifest.zst_sha256: ${m.zst_sha256}`);
+          }
+          if (typeof m.raw_sha256 !== "string" || !SHA256_RE.test(m.raw_sha256)) {
+            throw new Error(`Invalid manifest.raw_sha256: ${m.raw_sha256}`);
+          }
+
+          const zstPath = path.join("dist", m.zst_filename);
+          if (!fs.existsSync(zstPath)) {
+            throw new Error(`Missing compressed archive: ${zstPath}`);
+          }
+          const actualZstSha = sha256File(zstPath);
+          if (actualZstSha !== m.zst_sha256) {
+            throw new Error(`zst_sha256 mismatch: manifest=${m.zst_sha256} actual=${actualZstSha}`);
+          }
+
+          const sig = typeof m.signature === "string" ? m.signature.trim() : "";
+          if (shouldPublish || sig) {
+            if (!sig) throw new Error("manifest.signature is required for publish runs");
+            const payload = canonicalManifestPayload(m);
+            const verified = crypto.verify(null, payload, PUBKEY_PEM, Buffer.from(sig, "base64"));
+            if (!verified) throw new Error("manifest.json Ed25519 signature verification FAILED");
+            console.log(`PASS: manifest.json schema & Ed25519 signature verified (tag=${m.tag}, version=${m.codex_version}).`);
+          } else {
+            console.log(`PASS: manifest.json schema verified on unsigned non-publish run (tag=${m.tag}, version=${m.codex_version}).`);
+          }
+          NODE
+
+          echo "=== [Contract 2] Verify MODIFICATIONS.txt confirms Android patches (including 0004) ==="
+          test -f "${OUT}/MODIFICATIONS.txt"
+          grep -q "Apache-2.0 Section 4(b)" "${OUT}/MODIFICATIONS.txt" \
+            || { echo "FAIL: MODIFICATIONS.txt missing Apache-2.0 Section 4(b) header"; exit 1; }
+          shopt -s nullglob
+          patches=(repo/patches/codex/*.patch)
+          test "${#patches[@]}" -gt 0 || { echo "FAIL: No Android patches found under repo/patches/codex/"; exit 1; }
+          for p in "${patches[@]}"; do
+            pname="$(basename "$p")"
+            grep -Fq "$pname" "${OUT}/MODIFICATIONS.txt" \
+              || { echo "FAIL: MODIFICATIONS.txt missing applied patch ${pname}"; exit 1; }
+          done
+          grep -qE "0004-.*fallback-warning.*web-search" "${OUT}/MODIFICATIONS.txt" \
+            || { echo "FAIL: MODIFICATIONS.txt does not confirm 0004 fallback-warning/web-search patch"; exit 1; }
+          echo "PASS: MODIFICATIONS.txt lists all Android patches including 0004 fallback-warning/web-search."
+
+          echo "=== [Contract 3] Decompress .zst & verify raw_sha256 + AArch64 static 16KB ELF ==="
+          zstd -d -f "${OUT}/${ZST_NAME}" -o "${VERIFY_DIR}/${RAW_NAME}"
+          DECOMP_SHA="$(sha256sum "${VERIFY_DIR}/${RAW_NAME}" | awk '{print $1}')"
+          MANIFEST_RAW_SHA="$("${NODE_BIN}" -e 'const m=JSON.parse(require("fs").readFileSync("dist/manifest.json","utf8")); process.stdout.write(m.raw_sha256);')"
+          if [[ "${DECOMP_SHA}" != "${MANIFEST_RAW_SHA}" ]]; then
+            echo "FAIL: Decompressed .zst SHA-256 (${DECOMP_SHA}) != manifest raw_sha256 (${MANIFEST_RAW_SHA})"
+            exit 1
+          fi
+          ELF_HDR="$(readelf -h "${VERIFY_DIR}/${RAW_NAME}")"
+          echo "$ELF_HDR" | grep -qE "Type:\s+EXEC" \
+            || { echo "FAIL: Decompressed binary is not ET_EXEC"; exit 1; }
+          echo "$ELF_HDR" | grep -qE "Machine:\s+AArch64" \
+            || { echo "FAIL: Decompressed binary is not AArch64"; exit 1; }
+          PHDRS="$(readelf -lW "${VERIFY_DIR}/${RAW_NAME}")"
+          if echo "$PHDRS" | grep -q "INTERP"; then
+            echo "FAIL: Decompressed binary has PT_INTERP"; exit 1
+          fi
+          if echo "$PHDRS" | grep -q "RWE"; then
+            echo "FAIL: Decompressed binary has RWE segment"; exit 1
+          fi
+          if readelf -d "${VERIFY_DIR}/${RAW_NAME}" 2>/dev/null | grep -q "(NEEDED)"; then
+            echo "FAIL: Decompressed binary has DT_NEEDED"; exit 1
+          fi
+          python3 -c '
+          import sys
+          found = 0
+          for line in sys.stdin:
+              parts = line.split()
+              if parts and parts[0] == "LOAD":
+                  off, vaddr, align = int(parts[1], 16), int(parts[2], 16), int(parts[-1], 16)
+                  if align < 16384 or (vaddr % 16384) != (off % 16384):
+                      sys.exit(f"FAIL: Invalid PT_LOAD alignment/congruence: {line.strip()}")
+                  found += 1
+          if not found:
+              sys.exit("FAIL: No PT_LOAD segments found")
+          print(f"PASS: Decompressed ELF verified (AArch64 static ET_EXEC, 0 PT_INTERP, 0 DT_NEEDED, 0 RWE, {found} PT_LOAD >= 16384).")
+          ' <<< "$PHDRS"
+
+          echo "=== [Contract 4] Verify SHA256SUMS covers final signed manifest.json & passes sha256sum -c ==="
+          test ! -e "${OUT}/${RAW_NAME}" || { echo "FAIL: Uncompressed binary should not remain in dist/"; exit 1; }
+          MANIFEST_SHA="$(sha256sum "${OUT}/manifest.json" | awk '{print $1}')"
+          grep -Fq "${MANIFEST_SHA}  manifest.json" "${OUT}/SHA256SUMS" \
+            || { echo "FAIL: SHA256SUMS does not match final signed manifest.json (${MANIFEST_SHA})"; exit 1; }
+          mkdir -p "${VERIFY_DIR}/check"
+          for f in "${OUT}"/*; do
+            ln -s "$(realpath "$f")" "${VERIFY_DIR}/check/$(basename "$f")"
+          done
+          ln -s "${VERIFY_DIR}/${RAW_NAME}" "${VERIFY_DIR}/check/${RAW_NAME}"
+          (cd "${VERIFY_DIR}/check" && sha256sum -c SHA256SUMS)
+          echo "PASS: Pre-Publish Contract Verification succeeded 100%."
 
       - name: Upload 16KB codex binary & compliance artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4.6.2
