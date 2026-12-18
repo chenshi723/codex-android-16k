@@ -1,0 +1,70 @@
+diff --git a/codex-rs/core/src/tools/code_mode/mod.rs b/codex-rs/core/src/tools/code_mode/mod.rs
+index f30c092..4cf517e 100644
+--- a/codex-rs/core/src/tools/code_mode/mod.rs
++++ b/codex-rs/core/src/tools/code_mode/mod.rs
+@@ -1,3 +1,4 @@
++// Modified by codex-android-16k (2026-12-18): suppress unavailable code-mode host warning when falling back to Direct tools (Apache-2.0 Section 4(b)).
+ mod delegate;
+ mod execute_handler;
+ pub(crate) mod execute_spec;
+@@ -122,11 +123,11 @@ impl CodeModeService {
+     }
+ 
+     pub(crate) fn take_unavailable_warning(&self, tool_mode: ToolMode) -> Option<String> {
++        if tool_mode == ToolMode::Direct {
++            return None;
++        }
+         let error = self.availability.as_ref().err()?;
+-        let behavior = match tool_mode {
+-            ToolMode::Direct => "Falling back to direct tools",
+-            ToolMode::CodeMode | ToolMode::CodeModeOnly => "Code mode will fail closed",
+-        };
++        let behavior = "Code mode will fail closed";
+         (!self
+             .unavailable_warning_emitted
+             .swap(true, Ordering::Relaxed))
+diff --git a/codex-rs/core/src/tools/mod.rs b/codex-rs/core/src/tools/mod.rs
+index d5517eb..ecceb37 100644
+--- a/codex-rs/core/src/tools/mod.rs
++++ b/codex-rs/core/src/tools/mod.rs
+@@ -1,3 +1,4 @@
++// Modified by codex-android-16k (2026-12-18): fall back from CodeModeOnly to Direct tools when code-mode host is unavailable (Apache-2.0 Section 4(b)).
+ mod approvals;
+ pub(crate) mod call_trace;
+ pub(crate) mod code_mode;
+@@ -94,7 +95,10 @@ pub(crate) fn requested_tool_mode(turn_context: &TurnContext, model_info: &Model
+ pub(crate) fn effective_tool_mode(turn_context: &TurnContext, model_info: &ModelInfo) -> ToolMode {
+     let requested_tool_mode = requested_tool_mode(turn_context, model_info);
+     if !turn_context.code_mode_available
+-        && requested_tool_mode == ToolMode::CodeMode
++        && matches!(
++            requested_tool_mode,
++            ToolMode::CodeMode | ToolMode::CodeModeOnly
++        )
+         && !turn_context.config.code_mode.disable_in_process_fallback
+     {
+         ToolMode::Direct
+diff --git a/codex-rs/ext/web-search/src/extension.rs b/codex-rs/ext/web-search/src/extension.rs
+index 8c9f87e..17b95ae 100644
+--- a/codex-rs/ext/web-search/src/extension.rs
++++ b/codex-rs/ext/web-search/src/extension.rs
+@@ -1,3 +1,4 @@
++// Modified by codex-android-16k (2026-12-18): disable unsupported literature_search_query schema field in web.run tool (Apache-2.0 Section 4(b)).
+ use std::sync::Arc;
+ 
+ use codex_api::AllowedCaller;
+@@ -157,12 +158,8 @@ impl ToolContributor for WebSearchExtension {
+ 
+         let model = step_store.get::<ModelInfo>();
+         let model_slug = model.as_ref().map(|model| model.slug.as_str());
+-        let supports_literature_search = model.as_ref().is_some_and(|model| {
+-            model
+-                .experimental_supported_tools
+-                .iter()
+-                .any(|tool| tool == LITERATURE_SEARCH_QUERY)
+-        });
++        let _ = LITERATURE_SEARCH_QUERY;
++        let supports_literature_search = false;
+         vec![Arc::new(WebSearchTool {
+             session_id: session_store.level_id().to_string(),
+             http_client_factory: config.http_client_factory.clone(),
