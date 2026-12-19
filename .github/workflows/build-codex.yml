@@ -157,6 +157,14 @@ jobs:
               || { echo "FAIL: Missing Apache-2.0 §4(b) notice in ${f}"; exit 1; }
           done
           echo "PASS: All patched files carry Apache-2.0 §4(b) modification notices."
+          # Record baseline Cargo.lock SHA-256 before cargo deny / cargo build to detect any lockfile drift
+          test -f codex-rs/Cargo.lock || { echo "FAIL: Missing upstream codex-rs/Cargo.lock"; exit 1; }
+          git diff --quiet HEAD -- codex-rs/Cargo.lock \
+            || { echo "FAIL: Applied patches unexpectedly modified codex-rs/Cargo.lock"; git diff --stat HEAD -- codex-rs/Cargo.lock; exit 1; }
+          CARGO_LOCK_SHA256_BASELINE="$(sha256sum codex-rs/Cargo.lock | awk '{print $1}')"
+          test -n "${CARGO_LOCK_SHA256_BASELINE}"
+          echo "Recorded baseline codex-rs/Cargo.lock SHA-256: ${CARGO_LOCK_SHA256_BASELINE}"
+          echo "CARGO_LOCK_SHA256_BASELINE=${CARGO_LOCK_SHA256_BASELINE}" >> "$GITHUB_ENV"
 
       - name: Set up Rust toolchain (${{ steps.upstream-meta.outputs.rust_version }})
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31   # master
@@ -184,7 +192,15 @@ jobs:
         working-directory: upstream/codex-rs
         run: |
           set -euo pipefail
-          cargo deny --manifest-path Cargo.toml check licenses
+          cargo deny --locked --manifest-path Cargo.toml check licenses
+          CARGO_LOCK_SHA256_NOW="$(sha256sum Cargo.lock | awk '{print $1}')"
+          if [[ "${CARGO_LOCK_SHA256_NOW}" != "${CARGO_LOCK_SHA256_BASELINE:?CARGO_LOCK_SHA256_BASELINE is unset}" ]] \
+             || ! git -C .. diff --quiet HEAD -- codex-rs/Cargo.lock; then
+            echo "FAIL: codex-rs/Cargo.lock drifted during cargo deny (baseline=${CARGO_LOCK_SHA256_BASELINE}, current=${CARGO_LOCK_SHA256_NOW})"
+            git -C .. diff --stat HEAD -- codex-rs/Cargo.lock || true
+            exit 1
+          fi
+          echo "PASS: codex-rs/Cargo.lock unchanged after cargo deny (${CARGO_LOCK_SHA256_NOW})."
 
       - name: Save Cargo registry & git cache
         if: steps.cargo-cache.outputs.cache-hit != 'true'
@@ -311,6 +327,14 @@ jobs:
             --release \
             --locked \
             --bin codex
+          CARGO_LOCK_SHA256_NOW="$(sha256sum Cargo.lock | awk '{print $1}')"
+          if [[ "${CARGO_LOCK_SHA256_NOW}" != "${CARGO_LOCK_SHA256_BASELINE:?CARGO_LOCK_SHA256_BASELINE is unset}" ]] \
+             || ! git -C .. diff --quiet HEAD -- codex-rs/Cargo.lock; then
+            echo "FAIL: codex-rs/Cargo.lock drifted during cargo build --locked (baseline=${CARGO_LOCK_SHA256_BASELINE}, current=${CARGO_LOCK_SHA256_NOW})"
+            git -C .. diff --stat HEAD -- codex-rs/Cargo.lock || true
+            exit 1
+          fi
+          echo "PASS: codex-rs/Cargo.lock unchanged after cargo build --locked (${CARGO_LOCK_SHA256_NOW})."
 
       - name: Automated ELF / 16KB / Static ET_EXEC / jemalloc Acceptance Gate
         working-directory: upstream/codex-rs
@@ -399,6 +423,16 @@ jobs:
           cp "$BIN" "${OUT}/${RAW_NAME}"
           cp upstream/LICENSE "${OUT}/LICENSE"
           cp upstream/NOTICE "${OUT}/NOTICE"
+
+          # Assert Cargo.lock has zero drift before generating MODIFICATIONS.txt
+          CARGO_LOCK_SHA256_NOW="$(sha256sum upstream/codex-rs/Cargo.lock | awk '{print $1}')"
+          if [[ "${CARGO_LOCK_SHA256_NOW}" != "${CARGO_LOCK_SHA256_BASELINE:?CARGO_LOCK_SHA256_BASELINE is unset}" ]] \
+             || ! git -C upstream diff --quiet HEAD -- codex-rs/Cargo.lock; then
+            echo "FAIL: upstream/codex-rs/Cargo.lock drifted before MODIFICATIONS.txt generation (baseline=${CARGO_LOCK_SHA256_BASELINE}, current=${CARGO_LOCK_SHA256_NOW})"
+            git -C upstream diff --stat HEAD -- codex-rs/Cargo.lock || true
+            exit 1
+          fi
+          echo "PASS: upstream/codex-rs/Cargo.lock verified unchanged before MODIFICATIONS.txt (${CARGO_LOCK_SHA256_NOW})."
 
           {
             echo "# codex-android-16k Build Modification Notice (Apache-2.0 Section 4(b))"
@@ -659,6 +693,10 @@ jobs:
           done
           grep -qE "0004-.*fallback-warning.*web-search" "${OUT}/MODIFICATIONS.txt" \
             || { echo "FAIL: MODIFICATIONS.txt does not confirm 0004 fallback-warning/web-search patch"; exit 1; }
+          if grep -qE '(^|[[:space:]])codex-rs/Cargo\.lock([[:space:]]|$)' "${OUT}/MODIFICATIONS.txt"; then
+            echo "FAIL: MODIFICATIONS.txt unexpectedly lists codex-rs/Cargo.lock drift"
+            exit 1
+          fi
           echo "PASS: MODIFICATIONS.txt lists all Android patches including 0004 fallback-warning/web-search."
 
           echo "=== [Contract 3] Decompress .zst & verify raw_sha256 + AArch64 static 16KB ELF ==="
