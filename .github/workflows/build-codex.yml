@@ -157,13 +157,91 @@ jobs:
               || { echo "FAIL: Missing Apache-2.0 §4(b) notice in ${f}"; exit 1; }
           done
           echo "PASS: All patched files carry Apache-2.0 §4(b) modification notices."
-          # Record baseline Cargo.lock SHA-256 before cargo deny / cargo build to detect any lockfile drift
+          # Record baseline Cargo.lock SHA-256 and normalize upstream release tag workspace versions (0.0.0 -> Cargo.toml version)
+          # with a strict zero-third-party-drift gate so cargo deny --locked & cargo build --locked can run fully locked.
           test -f codex-rs/Cargo.lock || { echo "FAIL: Missing upstream codex-rs/Cargo.lock"; exit 1; }
           git diff --quiet HEAD -- codex-rs/Cargo.lock \
             || { echo "FAIL: Applied patches unexpectedly modified codex-rs/Cargo.lock"; git diff --stat HEAD -- codex-rs/Cargo.lock; exit 1; }
+          python3 - <<'PY'
+          import pathlib, re, sys, tomllib
+
+          root = pathlib.Path("codex-rs")
+          ws_toml = tomllib.loads((root / "Cargo.toml").read_text("utf-8"))
+          ws_ver = ws_toml.get("workspace", {}).get("package", {}).get("version")
+          if not ws_ver:
+              sys.exit("FAIL: Missing [workspace.package].version in codex-rs/Cargo.toml")
+
+          expected_local = {}
+          for cargo_toml in root.rglob("Cargo.toml"):
+              if cargo_toml == root / "Cargo.toml":
+                  continue
+              try:
+                  pkg = tomllib.loads(cargo_toml.read_text("utf-8")).get("package")
+              except Exception:
+                  continue
+              if not isinstance(pkg, dict) or not pkg.get("name"):
+                  continue
+              ver = pkg.get("version")
+              if isinstance(ver, dict) and ver.get("workspace") is True:
+                  expected_local[pkg["name"]] = ws_ver
+              elif isinstance(ver, str):
+                  expected_local[pkg["name"]] = ver
+
+          lock_path = root / "Cargo.lock"
+          orig_text = lock_path.read_text("utf-8")
+          orig_data = tomllib.loads(orig_text)
+
+          parts = re.split(r"(?m)(?=^\[\[package\]\]\s*$)", orig_text)
+          updated_count = 0
+          new_parts = []
+          for part in parts:
+              if not part.startswith("[[package]]"):
+                  new_parts.append(part)
+                  continue
+              parsed = tomllib.loads(part)["package"][0]
+              if "source" not in parsed:
+                  name = parsed["name"]
+                  want = expected_local.get(name)
+                  if want and parsed["version"] == "0.0.0" and want != "0.0.0":
+                      part_new, n = re.subn(
+                          r'(?m)^version = "0\.0\.0"$',
+                          f'version = "{want}"',
+                          part,
+                          count=1,
+                      )
+                      if n != 1:
+                          sys.exit(f"FAIL: Could not normalize local workspace crate version for {name}")
+                      part = part_new
+                      updated_count += 1
+              new_parts.append(part)
+
+          new_text = "".join(new_parts)
+          new_data = tomllib.loads(new_text)
+
+          orig_pkgs = orig_data["package"]
+          new_pkgs = new_data["package"]
+          if len(orig_pkgs) != len(new_pkgs) or orig_data.get("version") != new_data.get("version"):
+              sys.exit("FAIL: Cargo.lock package count or format version changed unexpectedly")
+          for op, np in zip(orig_pkgs, new_pkgs):
+              if "source" in op or "source" in np:
+                  if op != np:
+                      sys.exit(f"FAIL: External crate drifted in Cargo.lock: {op.get('name')} != {np.get('name')}")
+              else:
+                  if op["name"] != np["name"] or op.get("dependencies") != np.get("dependencies") or "checksum" in op or "checksum" in np:
+                      sys.exit(f"FAIL: Local crate metadata drifted unexpectedly: {op.get('name')}")
+                  if op["version"] != np["version"]:
+                      want = expected_local.get(op["name"])
+                      if not (op["version"] == "0.0.0" and np["version"] == want):
+                          sys.exit(f"FAIL: Unexpected local crate version change for {op['name']}: {op['version']} -> {np['version']}")
+
+          if updated_count > 0:
+              lock_path.write_text(new_text, encoding="utf-8")
+          print(f"PASS: Cargo.lock workspace-version sync verified ({updated_count} local crates 0.0.0 -> {ws_ver}, 0 third-party crates changed).")
+          PY
+          cp codex-rs/Cargo.lock /tmp/Cargo.lock.verified
           CARGO_LOCK_SHA256_BASELINE="$(sha256sum codex-rs/Cargo.lock | awk '{print $1}')"
           test -n "${CARGO_LOCK_SHA256_BASELINE}"
-          echo "Recorded baseline codex-rs/Cargo.lock SHA-256: ${CARGO_LOCK_SHA256_BASELINE}"
+          echo "Recorded verified baseline codex-rs/Cargo.lock SHA-256: ${CARGO_LOCK_SHA256_BASELINE}"
           echo "CARGO_LOCK_SHA256_BASELINE=${CARGO_LOCK_SHA256_BASELINE}" >> "$GITHUB_ENV"
 
       - name: Set up Rust toolchain (${{ steps.upstream-meta.outputs.rust_version }})
@@ -175,7 +253,7 @@ jobs:
       - name: Install cargo-deny
         uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c   # v2
         with:
-          tool: cargo-deny
+          tool: cargo-deny@0.22.3
 
       - name: Restore Cargo registry & git cache
         id: cargo-cache
@@ -195,9 +273,9 @@ jobs:
           cargo deny --locked --manifest-path Cargo.toml check licenses
           CARGO_LOCK_SHA256_NOW="$(sha256sum Cargo.lock | awk '{print $1}')"
           if [[ "${CARGO_LOCK_SHA256_NOW}" != "${CARGO_LOCK_SHA256_BASELINE:?CARGO_LOCK_SHA256_BASELINE is unset}" ]] \
-             || ! git -C .. diff --quiet HEAD -- codex-rs/Cargo.lock; then
+             || ! cmp -s Cargo.lock /tmp/Cargo.lock.verified; then
             echo "FAIL: codex-rs/Cargo.lock drifted during cargo deny (baseline=${CARGO_LOCK_SHA256_BASELINE}, current=${CARGO_LOCK_SHA256_NOW})"
-            git -C .. diff --stat HEAD -- codex-rs/Cargo.lock || true
+            diff -u /tmp/Cargo.lock.verified Cargo.lock | head -n 40 || true
             exit 1
           fi
           echo "PASS: codex-rs/Cargo.lock unchanged after cargo deny (${CARGO_LOCK_SHA256_NOW})."
@@ -329,9 +407,9 @@ jobs:
             --bin codex
           CARGO_LOCK_SHA256_NOW="$(sha256sum Cargo.lock | awk '{print $1}')"
           if [[ "${CARGO_LOCK_SHA256_NOW}" != "${CARGO_LOCK_SHA256_BASELINE:?CARGO_LOCK_SHA256_BASELINE is unset}" ]] \
-             || ! git -C .. diff --quiet HEAD -- codex-rs/Cargo.lock; then
+             || ! cmp -s Cargo.lock /tmp/Cargo.lock.verified; then
             echo "FAIL: codex-rs/Cargo.lock drifted during cargo build --locked (baseline=${CARGO_LOCK_SHA256_BASELINE}, current=${CARGO_LOCK_SHA256_NOW})"
-            git -C .. diff --stat HEAD -- codex-rs/Cargo.lock || true
+            diff -u /tmp/Cargo.lock.verified Cargo.lock | head -n 40 || true
             exit 1
           fi
           echo "PASS: codex-rs/Cargo.lock unchanged after cargo build --locked (${CARGO_LOCK_SHA256_NOW})."
@@ -424,12 +502,12 @@ jobs:
           cp upstream/LICENSE "${OUT}/LICENSE"
           cp upstream/NOTICE "${OUT}/NOTICE"
 
-          # Assert Cargo.lock has zero drift before generating MODIFICATIONS.txt
+          # Assert Cargo.lock has zero drift relative to the verified workspace-version-only baseline
           CARGO_LOCK_SHA256_NOW="$(sha256sum upstream/codex-rs/Cargo.lock | awk '{print $1}')"
           if [[ "${CARGO_LOCK_SHA256_NOW}" != "${CARGO_LOCK_SHA256_BASELINE:?CARGO_LOCK_SHA256_BASELINE is unset}" ]] \
-             || ! git -C upstream diff --quiet HEAD -- codex-rs/Cargo.lock; then
+             || ! cmp -s upstream/codex-rs/Cargo.lock /tmp/Cargo.lock.verified; then
             echo "FAIL: upstream/codex-rs/Cargo.lock drifted before MODIFICATIONS.txt generation (baseline=${CARGO_LOCK_SHA256_BASELINE}, current=${CARGO_LOCK_SHA256_NOW})"
-            git -C upstream diff --stat HEAD -- codex-rs/Cargo.lock || true
+            diff -u /tmp/Cargo.lock.verified upstream/codex-rs/Cargo.lock | head -n 40 || true
             exit 1
           fi
           echo "PASS: upstream/codex-rs/Cargo.lock verified unchanged before MODIFICATIONS.txt (${CARGO_LOCK_SHA256_NOW})."
@@ -446,7 +524,7 @@ jobs:
             done
             echo ""
             echo "## Modified Upstream Files"
-            (cd upstream && git diff --stat)
+            (cd upstream && git diff --stat -- ':!codex-rs/Cargo.lock')
           } > "${OUT}/MODIFICATIONS.txt"
 
           (
