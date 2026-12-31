@@ -52,8 +52,12 @@ jobs:
           set -euo pipefail
           TAG="${INPUT_TAG}"
           if [[ -z "$TAG" || "$TAG" == "latest" ]]; then
-            TAG="$(gh api "repos/openai/codex/releases?per_page=20" \
-              --jq '[.[] | select(.draft == false and .prerelease == false and (.tag_name | startswith("rust-v")))][0].tag_name')"
+            TAG="$(gh api "repos/openai/codex/releases/latest" \
+              --jq 'if (.draft == false and .prerelease == false and (.tag_name | startswith("rust-v"))) then .tag_name else "" end' 2>/dev/null || true)"
+            if [[ -z "$TAG" ]]; then
+              TAG="$(gh release list -R openai/codex --exclude-drafts --exclude-pre-releases --limit 20 --json tagName \
+                --jq '[.[] | select(.tagName | startswith("rust-v"))][0].tagName // ""')"
+            fi
           fi
           if [[ ! "$TAG" =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
             echo "FAIL: Invalid resolved codex_tag: '${TAG}'"
